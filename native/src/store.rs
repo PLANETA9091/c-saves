@@ -9750,6 +9750,13 @@ pub mod tests {
 
     /// Semi-realistic chunk: 24 sections, some shared via `variant`,
     /// palette + packed longs, heightmaps, block entities.
+    // v0.9.134: the store-level autoregen pins live here; the c-chunkky
+    // BRIDGE contract (bridge payload class, byte-exact first serve,
+    // block-level self-heal across the palette-normalizing write path,
+    // reopen durability) lives in tests/chunkgen_bridge.rs — wgen is an
+    // examples/ module and cannot be #[path]'d from an inline src/ test
+    // module, so that contract runs as an integration test against the
+    // real examples/wgen directory.
     #[test]
     fn autoregen_off_by_default_absent_is_a_miss() {
         // v0.9.133 CONTRACT PIN: the flag is OFF by default, and even with a
