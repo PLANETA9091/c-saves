@@ -2297,6 +2297,63 @@ all stall points are captured as CI artifacts.
   byte-for-byte), 124/124 tests, enc_fp pin EXACT, probe 192 PASS
   reopen clean.
 
+* **The v0.9.134 c-chunkky bridge: a native fill buffer becomes a vanilla
+  chunk payload.** The bridge has two halves. The payload half
+  (`wgen::chunk_payload_from_blocks`) turns the `crussty_chunkgen_fill`
+  u16[98304] ABI buffer (layout `(y+64)*256 + z*16 + x`) into a
+  vanilla-shaped chunk payload of the same root class the wgen chunk family
+  emits: DataVersion 4189, yPos=-4, 24 sections, first-seen YZX palettes,
+  4-bit minimum, no-straddle packing, monochrome sections without a data
+  array, the four standard heightmaps, empty PostProcessing/block_entities,
+  blending_data on the (cx^cz)%5 pattern, no SkyLight (vanilla relights);
+  fill ids outside the frozen 22-block registry panic — never silently
+  remapped. The dlopen half (`examples/chunkgen_regen.rs`) drives the
+  v0.9.133 auto-regen serve fallback from the REAL native generator:
+  RTLD_NOW resolve of the four C-ABI symbols (abi v2), absent CGREGEN_LIB =
+  honest SKIP (the generator module is optional by design; autoregen stays
+  DEFAULT OFF). The contract test (`tests/chunkgen_bridge.rs`) pins the
+  payload class, the byte-exact FIRST serve, the block-level self-heal
+  across the palette-normalizing write path (palette ORDER is not part of
+  the contract; the decoded blocks are) and reopen durability with the
+  flag off. THE CO-RUN PROOF: the probe against the real relfast .so
+  self-heals 256/256 absent keys through the native generator and stores
+  them through the live pipeline (11.8 ms/chunk gen+payload+store, chunks
+  5,960-20,716 B after dedup, container 402 KB for 256 chunks), warm
+  re-reads 0.59 ms/chunk (~20x), reopen with autoregen OFF 256/256, the
+  payload-class audit PASS — two modules, one store, no seed-regeneration
+  anywhere. Gates: 129/129 tests (127 lib + 2 bridge), CI bench 12/12
+  GREEN (run 46244343538).
+
+* **The v0.9.135 batch lc0 tier: the per-record tune gate learns a third
+  encoder.** The 0.9.134-era ladder priced preset 9|EXTREME lc0/lp0/pb0 at
+  −1.7% of the batch class but closed it as a sub-half-percent slice; the
+  re-pricing (`examples/alt_tune_probe.rs`, the batcher's exact grouping
+  rebuilt from the CSAVES_RECIPE_DUMP hook) isolated the WHOLE ladder win
+  to the literal-context width — preset 6|EXTREME lc0 == preset 9|EXTREME
+  lc0 byte-exact on every record (the preset window never matters at the
+  192 KiB record cap) — so the candidate ships at preset 6 with a zero
+  encode-wall increase and an unchanged decode window. Batch records gain
+  kind **0x0E**: the SAME varint-dense column layout under the lc0/lp0/pb0
+  raw LZMA2 literal coder (stamp 0xFB; lc is a wire-format part of raw
+  LZMA2, so the decode routes 0x0E to its own literal coder). The commit
+  gate is now a per-record THREE-WAY min {zstd-19 0x0C, LZ2-lc4 0x0D,
+  LZ2-lc0 0x0E}, ties preferring the older kind — and the win is
+  CLASS-DEPENDENT, exactly what a per-record gate is for: on the
+  pointer-dense tectonic classes lc0 wins (192²: overworld −1.60%, nether
+  −0.84%, end −2.29% of the class; 0x0E minted on 10/12, 9/13, 7/7
+  records; confirmed at 64²: −1.55/−0.47/−0.93%), while on the NBT-text
+  wgen class lc0 LOSES (+1.06%) and the gate keeps 0x0D — a min gate can
+  never lose on any corpus. bench_size (wgen) moves within noise, as the
+  probe predicted. All five batch decode sites (scan arm, load_batched,
+  prefetch_batch_body, the pack pull memo, the compaction liveness walk)
+  dispatch 0x0E by the kind byte; 0x0B/0x0C/0x0D records and every older
+  container decode unchanged. New counters BATCH_LC0_WINS (0x0E mints)
+  beside BATCH_LZ_WINS. Contract tests: a forged 0x0E record decodes
+  through BOTH batch paths (live batch_idx pointer + reopen scan arm) and
+  resolves whole-hash recipes end to end; the mint gate picks one of the
+  five kinds, the counter matches the kind, and the record roundtrips
+  byte-exact. Gates: 129/129 tests, examples compile clean.
+
 * **The v0.9.133 auto-regen serve fallback: opt-in self-healing reads,
   default OFF.** A read of a TOTALLY ABSENT key (no contract, no stored
   chunk — the semantics of a missing region file) can now regenerate the

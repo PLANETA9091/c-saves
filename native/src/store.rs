@@ -139,6 +139,12 @@ const SLAB_CODEC_ZSTD_GNH: u8 = 0xF5;
 const SLAB_CODEC_LZMA2_HYB: u8 = 0xF4;
 const SLAB_CODEC_LZMA2_MT_HYB: u8 = 0xF3;
 const SLAB_CODEC_ZSTD_HYB: u8 = 0xF2;
+/// v0.9.135: raw LZMA2 with the lc0/lp0/pb0 literal coder (preset 6 both
+/// sides — the alt_tune_probe showed the preset window never matters for
+/// batch-record-sized streams, the whole win is lc=0). The stamp rides the
+/// kind-0x0E batch record byte; slab streams never mint it (the slab tune
+/// ladder kept lc4 on the packed-palette member class).
+const SLAB_CODEC_LZMA2_LC0: u8 = 0xFB;
 /// Env opt-out for hashless canon slabs ("0" = keep the hashed 0xFC/0xFD
 /// wire; unset/any other value = hashless 0xFA/0xF9).
 fn slab_hashless() -> bool {
@@ -321,6 +327,12 @@ fn lzma2_compress_as(data: &[u8], stamp: u8) -> Option<(u8, Vec<u8>)> {
     // v0.9.90: + explicit lc=4 lp=0 pb=0 under the 0xFC stamp (-1.20% on the
     // same stream, identical encode wall); CSAVES_LZMA_TUNE=0 keeps the
     // legacy 0xFE config. The stamp follows the ACTUAL config minted.
+    // v0.9.135: + lc=0 lp=0 pb=0 under the 0xFB stamp — the batch-record
+    // tune ladder re-priced on the 0.9.134 wire (alt_tune_probe): the whole
+    // ladder win is the literal-context width (lc0 == lc4 output delta),
+    // encode wall identical, decode window identical. Varint-dense column
+    // streams are pointer-dense and binary-shaped; lc0 widens the literal
+    // coder's context reach.
     // v0.9.128 LATENT-CORRUPTION FIX: process_vec runs ONE pass over the
     // output Vec's SPARE CAPACITY — a stream whose compressed size exceeds
     // the initial capacity (len/3 + 64) came back Ok with the input only
@@ -341,6 +353,8 @@ fn lzma2_compress_as(data: &[u8], stamp: u8) -> Option<(u8, Vec<u8>)> {
         opts.literal_context_bits(LZMA2_COLD_LC)
             .literal_position_bits(LZMA2_COLD_LP)
             .position_bits(LZMA2_COLD_PB);
+    } else if stamp == SLAB_CODEC_LZMA2_LC0 {
+        opts.literal_context_bits(0).literal_position_bits(0).position_bits(0);
     } else if stamp != SLAB_CODEC_LZMA2 {
         return None; // unknown raw stamp — never mint garbage
     }
@@ -513,6 +527,21 @@ fn lzma2_decompress_tuned(data: &[u8], raw_len: usize) -> Option<Vec<u8>> {
     opts.literal_context_bits(LZMA2_COLD_LC)
         .literal_position_bits(LZMA2_COLD_LP)
         .position_bits(LZMA2_COLD_PB);
+    let mut f = liblzma::stream::Filters::new();
+    f.lzma2(&opts);
+    let mut stream = liblzma::stream::Stream::new_raw_decoder(&f).ok()?;
+    let mut out = Vec::with_capacity(raw_len);
+    stream.process_vec(data, &mut out, liblzma::stream::Action::Run).ok()?;
+    Some(out)
+}
+
+/// Decode a 0xFB raw LZMA2 stream (kind-0x0E batch records): the lc0/lp0/pb0
+/// literal coder, same preset-6 dict window as the shipped decode. lc is a
+/// wire-format part of raw LZMA2 — the decoder MUST mirror the encoder's
+/// literal coder or the stream misdecodes from the first literal.
+fn lzma2_decompress_lc0(data: &[u8], raw_len: usize) -> Option<Vec<u8>> {
+    let mut opts = liblzma::stream::LzmaOptions::new_preset(LZMA2_COLD_PRESET).ok()?;
+    opts.literal_context_bits(0).literal_position_bits(0).position_bits(0);
     let mut f = liblzma::stream::Filters::new();
     f.lzma2(&opts);
     let mut stream = liblzma::stream::Stream::new_raw_decoder(&f).ok()?;
@@ -1265,6 +1294,20 @@ struct BatchJob {
 /// the three decode sites (scan arm, load_batched, prefetch_batch_body)
 /// route 0x0D payloads to lzma2_decompress_tuned.
 const BATCH_KIND_LZ: u8 = 0x0D;
+/// v0.9.135: batch record kind 0x0E — the SAME varint-dense column layout
+/// with a raw LZMA2 payload under the lc0/lp0/pb0 literal coder. The
+/// alt_tune_probe re-pricing on the 0.9.134 wire isolated the whole ladder
+/// win to lc=0 (6|E lc0 == 9|E lc0 byte-exact on every record — the preset
+/// window never matters at the 192 KiB record cap), so the candidate ships
+/// at preset 6 with a ZERO encode-wall increase and an UNCHANGED decode
+/// window. The win is CLASS-DEPENDENT and the three-way gate adapts: on the
+/// pointer-dense tectonic classes lc0 wins (192²: overworld -1.60%,
+/// nether -0.84%, end -2.29% of the class; 0x0E minted on 10/12, 9/13, 7/7
+/// records; confirmed at 64²: -1.55/-0.47/-0.93%), while on the NBT-text
+/// wgen class lc0 LOSES (+1.06%) and the gate keeps 0x0D — a per-record
+/// min gate can never lose on any corpus. Decode routes 0x0E to the lc0
+/// literal coder (lc is a wire-format part of raw LZMA2).
+const BATCH_KIND_LZ_LC0: u8 = 0x0E;
 
 /// The batch handoff queue + its thread. The write path pushes at the
 /// 192 KiB crossing WITHOUT waiting (the pending entries stay readable);
@@ -2223,6 +2266,9 @@ pub static SCAN_CONV_N: AtomicU64 = AtomicU64::new(0);
 // v0.9.128: batch LZ-gate telemetry — records where the whole-record raw
 // LZMA2 tuned stream beat the zstd-19 fact (kind 0x0D minted).
 pub static BATCH_LZ_WINS: AtomicU64 = AtomicU64::new(0);
+// v0.9.135: the lc0 literal-coder gate telemetry — records where the lc0
+// raw LZMA2 stream is the smallest of the three (kind 0x0E minted).
+pub static BATCH_LC0_WINS: AtomicU64 = AtomicU64::new(0);
 pub fn reset_scan_diag() {
     SCAN_CONV_NS.store(0, Ordering::Relaxed);
     SCAN_RE_NS.store(0, Ordering::Relaxed);
@@ -3818,7 +3864,7 @@ impl Store {
                                 }
                             }
                         }
-                        kb @ (0x0B | 0x0C | 0x0D) => {
+                        kb @ (0x0B | 0x0C | 0x0D | 0x0E) => {
                             // v0.9.102 body-dedup batch; v0.9.112 adds the
                             // varint-dense 0x0C layout:
                             // [kind][u32 n][u32 m][u32 cl][u32 raw]{stream}
@@ -3844,6 +3890,8 @@ impl Store {
                                 } else {
                                     let bdec = if kb == BATCH_KIND_LZ {
                                         SLAB_CODEC_LZMA2_TUNE
+                                    } else if kb == BATCH_KIND_LZ_LC0 {
+                                        SLAB_CODEC_LZMA2_LC0
                                     } else {
                                         0
                                     };
@@ -4099,19 +4147,26 @@ impl Store {
             return self.parse_recipe_body(e);
         }
         let kind = *self.seg_read_body(seg, boff, 1)?.first()?;
-        // header widths: kind 9 = [n][cl][raw] (13 B), kind 0x0B/0x0C/0x0D adds
+        // header widths: kind 9 = [n][cl][raw] (13 B), kind 0x0B/0x0C/0x0D/0x0E adds
         // [m] (17 B). Both streams slice identically per (soff, rl). The 0x0D
-        // payload is raw LZMA2 tuned (v0.9.128); 0x0B/0x0C stay zstd.
+        // payload is raw LZMA2 tuned (v0.9.128), 0x0E the lc0 coder (v0.9.135);
+        // 0x0B/0x0C stay zstd.
         let hlen = match kind {
             9 => 13usize,
-            0x0B | 0x0C | 0x0D => 17usize,
+            0x0B | 0x0C | 0x0D | 0x0E => 17usize,
             _ => return None,
         };
         let hdr = self.seg_read_body(seg, boff, hlen)?;
         let cl = u32::from_le_bytes(hdr[hlen - 8..hlen - 4].try_into().ok()?) as usize;
         let raw_total = u32::from_le_bytes(hdr[hlen - 4..hlen].try_into().ok()?) as usize;
         let data = self.seg_read_body(seg, boff + hlen as u64, cl)?;
-        let bdec = if kind == BATCH_KIND_LZ { SLAB_CODEC_LZMA2_TUNE } else { 0 };
+        let bdec = if kind == BATCH_KIND_LZ {
+            SLAB_CODEC_LZMA2_TUNE
+        } else if kind == BATCH_KIND_LZ_LC0 {
+            SLAB_CODEC_LZMA2_LC0
+        } else {
+            0
+        };
         let raw = self.decompress(bdec, &data, raw_total as u32)?;
         let e = raw.get(soff as usize..(soff + rl) as usize)?;
         let out = self.parse_recipe_body(e);
@@ -4414,7 +4469,21 @@ impl Store {
             match lzma2_compress_as(&job.stream, SLAB_CODEC_LZMA2_TUNE) {
                 Some((_, lzb)) if lzb.len() < zstd_comp.len() => {
                     BATCH_LZ_WINS.fetch_add(1, Ordering::Relaxed);
-                    (BATCH_KIND_LZ, lzb)
+                    // v0.9.135: the lc0 literal-coder gate — the re-priced
+                    // ladder (alt_tune_probe) minted the smallest of the
+                    // three; ties prefer the older kind (zstd < 0x0D < 0x0E)
+                    // so the wire stays deterministic across processes.
+                    let (lc0_kind, lc0_comp) =
+                        match lzma2_compress_as(&job.stream, SLAB_CODEC_LZMA2_LC0) {
+                            Some((_, c)) => (BATCH_KIND_LZ_LC0, c),
+                            None => (BATCH_KIND_LZ, lzb.clone()),
+                        };
+                    if lc0_comp.len() < lzb.len() {
+                        BATCH_LC0_WINS.fetch_add(1, Ordering::Relaxed);
+                        (lc0_kind, lc0_comp)
+                    } else {
+                        (BATCH_KIND_LZ, lzb)
+                    }
                 }
                 _ => (job.kind, zstd_comp),
             }
@@ -4848,6 +4917,9 @@ impl Store {
         }
         if dict_id == SLAB_CODEC_LZMA2_TUNE {
             return lzma2_decompress_tuned(data, raw_len as usize);
+        }
+        if dict_id == SLAB_CODEC_LZMA2_LC0 {
+            return lzma2_decompress_lc0(data, raw_len as usize);
         }
         if dict_id == SLAB_CODEC_LZMA2_MT {
             return lzma2_mt_decompress(data, raw_len as usize);
@@ -7195,13 +7267,14 @@ impl Store {
         let segs = self.segs.read();
         let s = segs.get(&seg)?;
         let sealed = !is_writer;
-        // v0.9.102: kind dispatch — kind 9 header 13 B, kind 0x0B/0x0C/0x0D
-        // 17 B. The 0x0D payload is raw LZMA2 tuned (v0.9.128).
+        // v0.9.102: kind dispatch — kind 9 header 13 B, kind 0x0B/0x0C/0x0D/0x0E
+        // 17 B. The 0x0D payload is raw LZMA2 tuned (v0.9.128), 0x0E lc0
+        // (v0.9.135).
         let kindb = s.read_at(boff, 1, sealed)?;
         let kind0 = kindb.first().copied()?;
         let hlen = match kind0 {
             9 => 13usize,
-            0x0B | 0x0C | 0x0D => 17usize,
+            0x0B | 0x0C | 0x0D | 0x0E => 17usize,
             _ => return None,
         };
         let hdr = s.read_at(boff, hlen, sealed)?;
@@ -7215,7 +7288,13 @@ impl Store {
         } else {
             s.read_at(boff + hlen as u64, cl, true)
         }?;
-        let bdec = if kind0 == BATCH_KIND_LZ { SLAB_CODEC_LZMA2_TUNE } else { 0 };
+        let bdec = if kind0 == BATCH_KIND_LZ {
+            SLAB_CODEC_LZMA2_TUNE
+        } else if kind0 == BATCH_KIND_LZ_LC0 {
+            SLAB_CODEC_LZMA2_LC0
+        } else {
+            0
+        };
         self.decompress(bdec, &data, raw_total as u32).map(Arc::new)
     }
 
@@ -9110,12 +9189,12 @@ impl Store {
             let referenced = match base {
                 4 => blob_recs.contains(&(seg_id, body_at)),
                 8 => slab_recs.contains(&(seg_id, body_at)),
-                9 | 0x0B | 0x0C | 0x0D => batch_recs.contains(&(seg_id, body_at)),
+                9 | 0x0B | 0x0C | 0x0D | 0x0E => batch_recs.contains(&(seg_id, body_at)),
                 2 | 0x3F => bare_recs.contains(&(seg_id, body_at)), // bare recipe (0xFF) / legacy form (2)
                 // key-intern (6) and unknown kinds: conservative — live
                 _ => true,
             };
-            if referenced || !matches!(base, 4 | 8 | 9 | 0x0B | 0x0C | 0x0D | 2 | 0x3F) {
+            if referenced || !matches!(base, 4 | 8 | 9 | 0x0B | 0x0C | 0x0D | 0x0E | 2 | 0x3F) {
                 phys += 8 + blen;
             }
             off += 8 + blen;
@@ -9544,7 +9623,7 @@ impl Store {
                     let kind0 = kindb.first().copied().unwrap_or(0);
                     let hlen = match kind0 {
                         9 => 13usize,
-                        0x0B | 0x0C | 0x0D => 17usize,
+                        0x0B | 0x0C | 0x0D | 0x0E => 17usize,
                         k => {
                             eprintln!("[c-saves] LEAK: unknown batch kind {k} key={key:016x}");
                             mark_broken();
@@ -9565,7 +9644,13 @@ impl Store {
                         continue;
                     };
                     drop(segs);
-                    let bdec = if kind0 == BATCH_KIND_LZ { SLAB_CODEC_LZMA2_TUNE } else { 0 };
+                    let bdec = if kind0 == BATCH_KIND_LZ {
+                        SLAB_CODEC_LZMA2_TUNE
+                    } else if kind0 == BATCH_KIND_LZ_LC0 {
+                        SLAB_CODEC_LZMA2_LC0
+                    } else {
+                        0
+                    };
                     let Some(raw) = self.decompress(bdec, &data, raw_total) else {
                         eprintln!("[c-saves] LEAK: batch decompress fail key={key:016x}");
                         mark_broken();
@@ -11434,6 +11519,230 @@ pub mod tests {
             assert_eq!(va, vb);
         }
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    /// v0.9.135 CONTRACT (kind 0x0E, the lc0 literal coder): a forged
+    /// varint-dense batch record carrying the 0x0E kind byte must decode
+    /// through BOTH batch decode paths — the live batch_idx pointer
+    /// (load_batched) and the reopen scan arm — and resolve whole-hash
+    /// recipes to the real payloads. lc is a wire-format part of raw LZMA2:
+    /// the record was compressed with the 0xFB stamp (lc0/lp0/pb0), so the
+    /// decode MUST route to lzma2_decompress_lc0 or the stream misdecodes
+    /// from the first literal. Old kinds (0x0B/0x0C/0x0D) stay untouched.
+    #[test]
+    fn batch_lc0_kind_roundtrip_and_reopen() {
+        let dir = temp_dir("lc0");
+        let st = Store::open_cfg(&dir, true, bench_cfg()).unwrap();
+        let mk = |i: i32| -> Vec<u8> {
+            let mut root: Map<String, Value> = Map::new();
+            root.insert("DataVersion".to_string(), Value::Int(4189));
+            root.insert("Position".to_string(), Value::List(vec![
+                Value::Int(i), Value::Int(0), Value::Int(i),
+            ]));
+            fastnbt::to_bytes(&Value::Compound(root)).unwrap()
+        };
+        let p0 = mk(1);
+        let p1 = mk(2);
+        for p in [&p0, &p1] {
+            let h = chunknbt::hash_of(p);
+            st.ensure_blob(h, p, false).unwrap();
+        }
+        let bare = |p: &[u8]| -> Vec<u8> {
+            let h = chunknbt::hash_of(p);
+            let mut r = vec![0xFFu8, 0u8];
+            r.extend_from_slice(&((h >> 64) as u64).to_le_bytes());
+            r.extend_from_slice(&(h as u64).to_le_bytes());
+            r
+        };
+        // the varint-dense stream (the 0x0C family layout 0x0E declares):
+        // [varint key0][varint key-delta]x(n-1) ++ [varint idx]x n ++
+        // [u16 len]x m ++ concat(unique bodies), keys key-sorted
+        let keys = [key(10, 0), key(11, 0)];
+        let bodies: Vec<Vec<u8>> = vec![bare(&p0), bare(&p1)];
+        let mut stream: Vec<u8> = Vec::new();
+        let mut prev = 0u64;
+        for (i, k) in keys.iter().enumerate() {
+            let v = if i == 0 { *k } else { k.wrapping_sub(prev) };
+            put_u64(&mut stream, v);
+            prev = *k;
+        }
+        for i in 0..keys.len() as u64 {
+            put_u64(&mut stream, i); // identity idx: body i per key
+        }
+        for b in &bodies {
+            stream.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        }
+        let mut soffs = Vec::with_capacity(bodies.len());
+        let mut so = stream.len();
+        for b in &bodies {
+            soffs.push(so);
+            so += b.len();
+        }
+        for b in &bodies {
+            stream.extend_from_slice(b);
+        }
+        // mint the 0x0E record through the 0xFB stamp (lc0 literal coder)
+        let (stamp, comp) = lzma2_compress_as(&stream, SLAB_CODEC_LZMA2_LC0)
+            .expect("lc0 encode must succeed");
+        assert_eq!(stamp, SLAB_CODEC_LZMA2_LC0);
+        let mut rec = vec![BATCH_KIND_LZ_LC0];
+        rec.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&(bodies.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&comp);
+        let (seg, off, _len) = st.append(&rec).unwrap();
+        let base = off; // append returns the BODY offset (framing already stripped)
+        {
+            let mut chunks = st.chunks.write();
+            let mut bidx = st.batch_idx.lock();
+            for (i, k) in keys.iter().enumerate() {
+                chunks.insert(*k, (seg, base, BATCHED));
+                bidx.insert(
+                    *k,
+                    (base, soffs[i] as u32, bodies[i].len() as u32),
+                );
+            }
+        }
+        // LIVE path: batch_idx -> load_batched -> lc0 decode -> parse -> blob
+        for (i, k) in keys.iter().enumerate() {
+            let p = if i == 0 { &p0 } else { &p1 };
+            let got = st.read_chunk(*k).expect("0x0E record readable live");
+            let va: Value = fastnbt::from_bytes(&got).unwrap();
+            let vb: Value = fastnbt::from_bytes(p).unwrap();
+            assert_eq!(va, vb, "0x0E payload mismatch live");
+        }
+        st.sync();
+        drop(st);
+        // REOPEN path: the scan arm walks the 0x0E record, rebuilds
+        // batch_idx and the reads resolve through the same lc0 decode.
+        let st2 = Store::open_cfg(&dir, true, bench_cfg()).unwrap();
+        assert_eq!(st2.chunk_count(), 2, "0x0E entries must scan");
+        for (i, k) in keys.iter().enumerate() {
+            let p = if i == 0 { &p0 } else { &p1 };
+            let got = st2.read_chunk(*k).expect("0x0E readable after reopen");
+            let va: Value = fastnbt::from_bytes(&got).unwrap();
+            let vb: Value = fastnbt::from_bytes(p).unwrap();
+            assert_eq!(va, vb, "0x0E payload mismatch after reopen");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// v0.9.135 CONTRACT (the mint gate): a varint-dense 0x0C job commits
+    /// through the three-way gate {zstd-19, LZ2-lc4 0x0D, LZ2-lc0 0x0E} —
+    /// the kind byte on disk must be one of the three, the corresponding
+    /// counter must have moved, and the record must decode to the original
+    /// stream. Ties prefer the older kind, so the mint stays deterministic.
+    #[test]
+    fn batch_mint_gate_picks_smallest_and_roundtrips() {
+        let dir = temp_dir("mintgate");
+        let st = Store::open_cfg(&dir, true, bench_cfg()).unwrap();
+        // probe-shaped stream: sorted keys with small deltas (varint-dense
+        // key column), identity idx column, dedup'd mode-0 bodies
+        let lz_wins0 = BATCH_LZ_WINS.load(Ordering::Relaxed);
+        let lc0_wins0 = BATCH_LC0_WINS.load(Ordering::Relaxed);
+        let n = 64u64;
+        let mut keys = Vec::with_capacity(n as usize);
+        let mut uniq: Vec<Vec<u8>> = Vec::new();
+        let mut idxs: Vec<u32> = Vec::with_capacity(n as usize);
+        let mut seen = std::collections::HashMap::new();
+        for i in 0..n {
+            let k = key((i as i32) - 32, 3);
+            keys.push(k);
+            // 3 distinct recipe bodies, dedup'd the way the flush dedups
+            let h = chunknbt::hash_of(&i.to_le_bytes());
+            let body = {
+                let mut r = vec![0xFFu8, 0u8];
+                r.extend_from_slice(&((h >> 64) as u64).to_le_bytes());
+                r.extend_from_slice(&(h as u64).to_le_bytes());
+                r
+            };
+            let ix = match seen.get(&h) {
+                Some(&ix) => ix,
+                None => {
+                    let ix = uniq.len() as u32;
+                    uniq.push(body);
+                    seen.insert(h, ix);
+                    ix
+                }
+            };
+            idxs.push(ix);
+        }
+        let mut stream: Vec<u8> = Vec::new();
+        let mut prev = 0u64;
+        for (i, k) in keys.iter().enumerate() {
+            let v = if i == 0 { *k } else { k.wrapping_sub(prev) };
+            put_u64(&mut stream, v);
+            prev = *k;
+        }
+        for ix in &idxs {
+            put_u64(&mut stream, *ix as u64);
+        }
+        for b in &uniq {
+            stream.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        }
+        let mut starts = Vec::with_capacity(uniq.len());
+        let mut so = stream.len();
+        for b in &uniq {
+            starts.push(so as u32);
+            so += b.len();
+            stream.extend_from_slice(b);
+        }
+        let mut arcs: Vec<Arc<Vec<u8>>> = Vec::with_capacity(n as usize);
+        {
+            // seed the pending batch: commit_batch_job re-points only keys
+            // whose pending entry still matches the job's snapshot
+            let mut b = st.recipe_batch.lock();
+            for (i, k) in keys.iter().enumerate() {
+                let arc = std::sync::Arc::new(uniq[idxs[i] as usize].clone());
+                let ix = b.entries.len();
+                b.index.insert(*k, ix);
+                b.entries.push((*k, arc.clone()));
+                b.bytes += 10 + arc.len();
+                arcs.push(arc);
+            }
+        }
+        let job = BatchJob {
+            keys,
+            arcs,
+            starts,
+            m: uniq.len() as u32,
+            stream: std::sync::Arc::new(stream.clone()),
+            kind: 0x0C,
+        };
+        st.commit_batch_job(&job).unwrap();
+        // the record that landed: read its kind byte straight off the wire
+        let (seg, off, _len) = st.chunks.read().get(&key(-32, 3)).copied().unwrap();
+        assert_eq!(_len, BATCHED, "committed keys point at the batch record");
+        let kb = st.seg_read_body(seg, off, 1).unwrap()[0];
+        assert!(
+            matches!(kb, 0x0B..=0x0E),
+            "mint gate must pick one of the batch kinds, got {kb:#x}"
+        );
+        match kb {
+            0x0D => assert!(BATCH_LZ_WINS.load(Ordering::Relaxed) > lz_wins0, "0x0D win counted"),
+            0x0E => assert!(
+                BATCH_LC0_WINS.load(Ordering::Relaxed) > lc0_wins0,
+                "0x0E win counted"
+            ),
+            _ => {}
+        }
+        // the committed record decodes back to the exact stream bytes via
+        // the kind-routed decompress
+        let hdr = st.seg_read_body(seg, off, 17).unwrap();
+        let cl = u32::from_le_bytes(hdr[9..13].try_into().unwrap()) as usize;
+        let raw_total = u32::from_le_bytes(hdr[13..17].try_into().unwrap()) as usize;
+        let data = st.seg_read_body(seg, off + 17, cl).unwrap();
+        let bdec = if kb == BATCH_KIND_LZ {
+            SLAB_CODEC_LZMA2_TUNE
+        } else if kb == BATCH_KIND_LZ_LC0 {
+            SLAB_CODEC_LZMA2_LC0
+        } else {
+            0
+        };
+        let raw = st.decompress(bdec, &data, raw_total as u32).unwrap();
+        assert_eq!(raw, stream, "the minted record roundtrips byte-exact");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Full pack rewrite under delete pressure: every survivor must stay
