@@ -48,6 +48,25 @@ fn key_of(cx: i32, cz: i32) -> u64 {
     ((cx as u64) << 32) | (cz as u32 as u64)
 }
 
+/// Recursive dir byte size (the container-cost number's base).
+fn dir_bytes(p: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            let meta = match e.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.is_dir() {
+                total += dir_bytes(&e.path());
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
 fn main() {
     let dir = std::env::var("CGREGEN_DIR").expect("CGREGEN_DIR required");
     let n: usize = env_parse("CGREGEN_N", 256);
@@ -62,6 +81,7 @@ fn main() {
 
     // the store first (enable needs the live handle), then the bridge —
     // the same two steps the LIVE attach runs (open -> maybe_attach_live)
+    let bytes_a = dir_bytes(std::path::Path::new(&dir));
     let cfg = Cfg { autoregen: true, ..Cfg::default() };
     let s = Store::open_cfg(&PathBuf::from(&dir), true, cfg).unwrap();
     let bridge = regen::enable(&s, &lib, seed, BLOCK_MIN_Y, WORLD_HEIGHT)
@@ -166,6 +186,17 @@ fn main() {
     }
     println!("live reopen (flag OFF): {reopen4}/{n} served from the stored container");
     let audit4 = audit_payload(s4.read_chunk(key_of(off, off)).as_deref());
+    // the container's cost of the self-healed world — the compression
+    // line's live number: 10-20 KiB bridge payloads land through the
+    // canonical pipeline at ~1.5 KiB/chunk in the container
+    let attempts_end = ST_AUTOREGEN.0.load(Ordering::Relaxed);
+    let bytes_b = dir_bytes(std::path::Path::new(&dir));
+    println!(
+        "container cost: {} B/chunk across {} healed chunks ({} B total)",
+        (bytes_b.saturating_sub(bytes_a)) / attempts_end.max(1),
+        attempts_end,
+        bytes_b.saturating_sub(bytes_a)
+    );
     bridge.free_ctx();
     println!("payload class: {audit} / live {audit4}");
 

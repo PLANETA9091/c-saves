@@ -664,6 +664,22 @@ jobs:
           no_mca
           echo "autoregen gate OK: $HEALS absent far keys self-healed through the REAL c-chunkky generator"
 
+          # ---- run 7: the healed region is CONTAINER PROPERTY (v0.9.138) —
+          # a restart WITHOUT the autoregen envs re-serves chunk 1000,1000
+          # from the stored container: no bridge armed, no heals, zero .mca.
+          # The self-healed keys now behave exactly like any other stored
+          # chunk — Paper deserializes the canonically re-encoded form
+          # (palette order normalized by frequency, data remapped — the
+          # documented non-contract) and the container owns the region.
+          ( wait_done run7.log; echo "forceload add 16000 16000"; sleep 60; echo stop ) | timeout --signal=TERM --kill-after=120 260 \
+            java -Xms512M -Xmx1500M $AGENT -Dcsaves.statsfile=stats-live.txt \
+            -cp "$CP" org.bukkit.craftbukkit.Main nogui > run7.log 2>&1 || true
+          grep -q "Done (" run7.log || { echo "FAIL run7: no Done"; tail -40 run7.log; exit 1; }
+          [ "$(grep -c "autoregen: chunk" run7.log || true)" = "0" ] || { echo "FAIL run7: autoregen healed during a flag-OFF restart"; exit 1; }
+          check_stats 0 1
+          no_mca
+          echo "restart gate OK: the healed far region re-serves from the container without the bridge"
+
           python3 -c "import re; lines=[l.strip() for l in open('stats-live.txt') if re.search(r'fn=(\d+)', l)]; cands=[(int(re.search(r'fn=(\d+)', l).group(1)), l) for l in lines]; best=max(cands)[1] if cands else [l.strip() for l in open('stats-live.txt')][-1]; open('meters-live.txt','w').write(best+chr(10)); print('meters-live: fn=%d best of %d stats lines' % (max(cands)[0] if cands else -1, len(cands)))"
 
           # ---- offline ground truth: the container holds the edit, zero .mca ----

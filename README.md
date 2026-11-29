@@ -2297,6 +2297,16 @@ all stall points are captured as CI artifacts.
   byte-for-byte), 124/124 tests, enc_fp pin EXACT, probe 192 PASS
   reopen clean.
 
+* **The v0.9.138 the healed region is container property.** The probe
+  grew a container-cost meter — 512 self-healed chunks land at
+  **1552 B/chunk** (794968 B total; 10-20 KiB bridge payloads through the
+  canonical pipeline). CI paper-bench grew run 7: a restart WITHOUT the
+  autoregen envs re-serves chunk 1000,1000 from the stored container —
+  no bridge armed, zero heals, zero .mca; the self-healed keys now behave
+  exactly like any other stored chunk (Paper deserializes the canonically
+  re-encoded form — palette order normalized by frequency, data remapped,
+  the documented non-contract).
+
 * **The v0.9.137 the bridge attaches to the live server.** The c-chunkky
   generator arms itself INSIDE the real server process at world attach:
   `engine::Registry::attach` calls `regen::maybe_attach_live` — the opt-in
