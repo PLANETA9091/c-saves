@@ -530,6 +530,11 @@ jobs:
         run: |
           cargo build --release
           cargo build --release --example paper_probe
+      - name: build the c-chunkky generator bridge (.so)
+        run: |
+          git clone --depth 1 https://github.com/PLANETA9091/c-chunkky.git /tmp/c-chunkky
+          cargo build --release --lib --manifest-path /tmp/c-chunkky/native/Cargo.toml
+          test -f /tmp/c-chunkky/native/target/release/libcrussty_chunkgen.so
       - name: fetch paperclip 26.3 and boot once to produce the mapped server jar
         run: |
           URL=$(curl -s https://fill.papermc.io/v3/projects/paper/versions/26.3/builds/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['downloads']['server:default']['url'])")
@@ -638,6 +643,26 @@ jobs:
           grep -q "Done (" run4.log || { echo "FAIL run4: no Done"; tail -40 run4.log; exit 1; }
           check_stats 0 1
           no_mca
+
+          # ---- run 6: AUTOREGEN LIVE (v0.9.137) — absent far keys self-heal
+          # through the c-chunkky bridge. CSAVES_AUTOREGEN=1 is the opt-in
+          # flag (DEFAULT OFF, Cfg::from_env); CSAVES_REGEN_LIB points at the
+          # REAL generator .so; engine::Registry::attach arms it as the
+          # region store's serve fallback at world attach. The forceload
+          # window at 16000,16000 (chunk 1000,1000) is absent from the
+          # container: every fetch is a miss -> fill -> payload -> store ->
+          # serve, and Paper never worldgens these chunks — the container's
+          # generator IS the world there.
+          ( wait_done run6.log; echo "forceload add 16000 16000"; sleep 90; echo stop ) | timeout --signal=TERM --kill-after=120 260 \
+            env CSAVES_AUTOREGEN=1 CSAVES_REGEN_LIB=/tmp/c-chunkky/native/target/release/libcrussty_chunkgen.so \
+            java -Xms512M -Xmx1500M $AGENT -Dcsaves.statsfile=stats-regen.txt \
+            -cp "$CP" org.bukkit.craftbukkit.Main nogui > run6.log 2>&1 || true
+          grep -q "Done (" run6.log || { echo "FAIL run6: no Done"; tail -40 run6.log; exit 1; }
+          grep -q "autoregen bridge:" run6.log || { echo "FAIL run6: the autoregen bridge never armed"; grep "c-saves" run6.log | head -30; exit 1; }
+          HEALS=$(grep -c "autoregen: chunk" run6.log || true); HEALS=${HEALS:-0}
+          [ "$HEALS" -ge 9 ] || { echo "FAIL run6: only $HEALS autoregen heals (the 3x3 forceload window must heal)"; exit 1; }
+          no_mca
+          echo "autoregen gate OK: $HEALS absent far keys self-healed through the REAL c-chunkky generator"
 
           python3 -c "import re; lines=[l.strip() for l in open('stats-live.txt') if re.search(r'fn=(\d+)', l)]; cands=[(int(re.search(r'fn=(\d+)', l).group(1)), l) for l in lines]; best=max(cands)[1] if cands else [l.strip() for l in open('stats-live.txt')][-1]; open('meters-live.txt','w').write(best+chr(10)); print('meters-live: fn=%d best of %d stats lines' % (max(cands)[0] if cands else -1, len(cands)))"
 

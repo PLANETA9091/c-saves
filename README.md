@@ -2297,6 +2297,26 @@ all stall points are captured as CI artifacts.
   byte-for-byte), 124/124 tests, enc_fp pin EXACT, probe 192 PASS
   reopen clean.
 
+* **The v0.9.137 the bridge attaches to the live server.** The c-chunkky
+  generator arms itself INSIDE the real server process at world attach:
+  `engine::Registry::attach` calls `regen::maybe_attach_live` — the opt-in
+  contract (`CSAVES_AUTOREGEN=1` flag, DEFAULT OFF + `CSAVES_REGEN_LIB=<.so>`
+  + `CSAVES_REGEN_SEED`, region store only). Flag without a lib = one honest
+  log line, the serve fallback stays a no-op (the generator module is
+  optional by design); an explicitly pointed but broken lib = panic —
+  opt-in never degrades silently. The payload half moved to
+  `src/regen.rs` (`CGREGISTRY` + `chunk_payload_from_blocks` + the vanilla
+  bit packers) so the probes and the live process share ONE source of
+  truth; wgen re-exports byte-identically. `chunkgen_regen` grew phase 4 —
+  the exact live attach path: `Store::open` (Cfg::from_env) +
+  `maybe_attach_live`, fresh +64/+64 window healed 256/256 at 6.3 ms/chunk
+  (regen wall 8.8 ms, warm self-heal 0.06 ms — the healed keys then serve
+  from the container with the flag OFF, payload class PASS on both paths).
+  CI paper-bench grew run 6: a real Paper 26.3 server boots on the run-1
+  container with the envs set and forceloads chunk 1000,1000 — every fetch
+  is a miss, the bridge fills it, Paper plays the generator's terrain with
+  zero worldgen and zero .mca (gates: armed line, >= 9 heals, no_mca).
+
 * **The v0.9.134 c-chunkky bridge: a native fill buffer becomes a vanilla
   chunk payload.** The bridge has two halves. The payload half
   (`wgen::chunk_payload_from_blocks`) turns the `crussty_chunkgen_fill`

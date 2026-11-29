@@ -48,6 +48,11 @@ impl Registry {
                 );
             }
         }
+        // v0.9.137: the LIVE autoregen attach contract — region store only,
+        // opt-in via CSAVES_AUTOREGEN=1 + CSAVES_REGEN_LIB (see regen.rs):
+        // flag off = nothing; flag without lib = one honest log, the fallback
+        // stays a no-op; flag with a broken lib = loud panic. DEFAULT OFF.
+        crate::regen::maybe_attach_live(&store, kind);
         let chunk_count = store.chunk_count();
         let mut stores = self.stores.write();
         stores.push((store.clone(), whole_mode));

@@ -1,13 +1,17 @@
-//! chunkgen_regen (v0.9.134): the c-chunkky bridge priced end to end —
+//! chunkgen_regen (v0.9.137): the c-chunkky bridge priced end to end —
 //! the auto-regen serve fallback (v0.9.133, DEFAULT OFF) driven by the
-//! REAL native generator. `crussty_chunkgen_fill` (dlopen'd from
-//! CGREGEN_LIB) fills the u16[98304] ABI buffer, `chunk_payload_from_blocks`
-//! turns it into a vanilla-shaped chunk payload, the store's autoregen
-//! serve step stores it through the LIVE pipeline and serves it; re-reads
-//! are plain store hits. This is the first c-saves x c-chunkky co-run
-//! proof: two modules, one store, no seed-regeneration anywhere — the
-//! generator module is an OPTIONAL peer, absent .so means SKIP, never
-//! failure.
+//! REAL native generator, through the crate's own regen module (the
+//! dlopen half moved into src/regen.rs in v0.9.137, so the probe and the
+//! LIVE agent attach run the SAME code). `crussty_chunkgen_fill` fills
+//! the u16[98304] ABI buffer, `chunk_payload_from_blocks` turns it into a
+//! vanilla-shaped chunk payload, the store's autoregen serve step stores
+//! it through the LIVE pipeline and serves it; re-reads are plain store
+//! hits. Phase 4 drives the exact LIVE attach contract (Store::open +
+//! regen::maybe_attach_live under CSAVES_AUTOREGEN=1 + CSAVES_REGEN_LIB)
+//! — the path a real server process runs at world attach. This is the
+//! first c-saves x c-chunkky co-run proof: two modules, one store, no
+//! seed-regeneration anywhere — the generator module is an OPTIONAL peer,
+//! absent .so means SKIP, never failure.
 //!
 //! Environment:
 //!   CGREGEN_DIR=<dir>    work dir (required)
@@ -21,78 +25,20 @@
 //! Exit code 0 = every absent key served after regeneration through the
 //! REAL generator AND every re-read hit the store AND the payload class
 //! holds (24 sections, registry-clean palettes, pure-air top section,
-//! heightmaps, Status full); nonzero otherwise.
+//! heightmaps, Status full) AND the live attach path heals an untouched
+//! far window; nonzero otherwise.
 
+use c_saves::regen;
 use c_saves::store::{Cfg, Store, ST_AUTOREGEN};
-use std::os::raw::{c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[path = "wgen/mod.rs"]
 mod wgen;
 
-const OUT_LEN: usize = 16 * 16 * 384; // 98304 u16 — the c-chunkky ABI buffer
 const BLOCK_MIN_Y: i32 = -64;
 const WORLD_HEIGHT: i32 = 384;
-
-// ------------------------------------------------------------- dlopen ----
-
-const RTLD_LOCAL: c_int = 0;
-const RTLD_NOW: c_int = 2;
-
-extern "C" {
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}
-
-struct Bridge {
-    abi_version: unsafe extern "C" fn() -> u32,
-    ctx_new: unsafe extern "C" fn(seed: i64, min_y: i32, height: i32) -> i64,
-    ctx_free: unsafe extern "C" fn(ctx: i64),
-    fill: unsafe extern "C" fn(ctx: i64, cx: i32, cz: i32, out: *mut u16, out_len: usize) -> i32,
-    _handle: *mut c_void,
-}
-
-/// Resolve the four c-chunkky C-ABI symbols. Any missing symbol or a
-/// failing dlopen is a HARD error here (panic) — this probe runs only when
-/// CGREGEN_LIB is explicitly pointed at the built module, so a broken
-/// library must be loud, not silently skipped.
-unsafe fn resolve(path: &str) -> Bridge {
-    let cpath = std::ffi::CString::new(path).expect("lib path");
-    let h = dlopen(cpath.as_ptr(), RTLD_LOCAL | RTLD_NOW);
-    if h.is_null() {
-        panic!("dlopen({path}) failed — is this the c-chunkky relfast .so?");
-    }
-    unsafe fn sym(h: *mut c_void, name: &str, path: &str) -> *mut c_void {
-        let c = std::ffi::CString::new(name).unwrap();
-        let p = dlsym(h, c.as_ptr());
-        if p.is_null() {
-            panic!("symbol {name} missing in {path} — ABI drift against c-chunkky");
-        }
-        p
-    }
-    Bridge {
-        abi_version: std::mem::transmute::<
-            *mut c_void,
-            unsafe extern "C" fn() -> u32,
-        >(sym(h, "crussty_chunkgen_abi_version", path)),
-        ctx_new: std::mem::transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(i64, i32, i32) -> i64,
-        >(sym(h, "crussty_chunkgen_ctx_new", path)),
-        ctx_free: std::mem::transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(i64),
-        >(sym(h, "crussty_chunkgen_ctx_free", path)),
-        fill: std::mem::transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(i64, i32, i32, *mut u16, usize) -> i32,
-        >(sym(h, "crussty_chunkgen_fill", path)),
-        _handle: h,
-    }
-}
 
 fn env_parse<T: std::str::FromStr>(name: &str, dflt: T) -> T {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(dflt)
@@ -114,33 +60,16 @@ fn main() {
         }
     };
 
-    let bridge = unsafe { resolve(&lib) };
-    let abi = unsafe { (bridge.abi_version)() };
-    println!("c-chunkky bridge loaded: {lib} (abi v{abi})");
-
-    let ctx = unsafe { (bridge.ctx_new)(seed, BLOCK_MIN_Y, WORLD_HEIGHT) };
-    if ctx <= 0 {
-        panic!("crussty_chunkgen_ctx_new({seed}, {BLOCK_MIN_Y}, {WORLD_HEIGHT}) = {ctx}");
-    }
-    println!("ctx_new: seed={seed} min_y={BLOCK_MIN_Y} height={WORLD_HEIGHT} -> ctx {ctx}");
-
+    // the store first (enable needs the live handle), then the bridge —
+    // the same two steps the LIVE attach runs (open -> maybe_attach_live)
     let cfg = Cfg { autoregen: true, ..Cfg::default() };
     let s = Store::open_cfg(&PathBuf::from(&dir), true, cfg).unwrap();
-
-    let buf: Arc<Mutex<Box<[u16; OUT_LEN]>>> =
-        Arc::new(Mutex::new(vec![0u16; OUT_LEN].into_boxed_slice().try_into().unwrap()));
-    let fill = bridge.fill;
-    s.set_autoregen_source(Some(Arc::new(move |key| {
-        let cx = (key >> 32) as i32;
-        let cz = key as u32 as i32;
-        let mut b = buf.lock().unwrap();
-        let rc = unsafe { fill(ctx, cx, cz, b.as_mut_ptr(), OUT_LEN) };
-        if rc != 0 {
-            panic!("crussty_chunkgen_fill({cx},{cz}) = {rc}");
-        }
-        // the bridge's payload half: u16 blocks -> vanilla-shaped NBT
-        Some(wgen::chunk_payload_from_blocks(b.as_slice(), cx, cz))
-    })));
+    let bridge = regen::enable(&s, &lib, seed, BLOCK_MIN_Y, WORLD_HEIGHT)
+        .unwrap_or_else(|e| panic!("c-chunkky bridge enable failed: {e}"));
+    println!(
+        "c-chunkky bridge loaded: {lib} (abi v{}, ctx {})",
+        bridge.abi, bridge.ctx
+    );
 
     // 1. regeneration wall: N absent keys, each read = REAL gen + store + serve
     let side = (n as f64).sqrt().ceil() as i32;
@@ -194,19 +123,67 @@ fn main() {
     println!("reopen (flag OFF): {reopen_ok}/{n} served from the stored container");
 
     let audit = audit_payload(s2.read_chunk(key_of(0, 0)).as_deref());
-    unsafe { (bridge.ctx_free)(ctx) };
-    println!("payload class: {audit}");
+    drop(s2);
+
+    // 4. the LIVE attach path (v0.9.137): exactly what the agent process
+    //    runs — Store::open (Cfg::from_env) + regen::maybe_attach_live
+    //    under CSAVES_AUTOREGEN=1 + CSAVES_REGEN_LIB. A fresh FAR window
+    //    (+64,+64) keeps the counter delta honest (phases 2/3 were hits).
+    //    The phase-4 context lives for the process lifetime — the attach
+    //    contract arms the bridge for the store's lifetime, exit reclaims.
+    std::env::set_var("CSAVES_AUTOREGEN", "1");
+    std::env::set_var("CSAVES_REGEN_LIB", &lib);
+    let s3 = Store::open(&PathBuf::from(&dir), true).unwrap();
+    regen::maybe_attach_live(&s3, "region");
+    let off = 64i32;
+    let t4 = Instant::now();
+    let mut served4 = 0usize;
+    for i in 0..n {
+        let cx = (i as i32 % side) - side / 2 + off;
+        let cz = (i as i32 / side) - side / 2 + off;
+        if s3.read_chunk(key_of(cx, cz)).is_some() {
+            served4 += 1;
+        }
+    }
+    let wall4 = t4.elapsed().as_secs_f64();
+    let attempts4 = ST_AUTOREGEN.0.load(Ordering::Relaxed) - attempts;
+    let stored4 = ST_AUTOREGEN.1.load(Ordering::Relaxed) - stored;
+    println!(
+        "live attach path: {served4}/{n} healed in {wall4:.2}s ({:.1} ms/chunk), attempts+{attempts4} stored+{stored4}",
+        wall4 * 1000.0 / n.max(1) as f64
+    );
+    s3.sync();
+    drop(s3);
+    std::env::set_var("CSAVES_AUTOREGEN", "0");
+    let s4 = Store::open(&PathBuf::from(&dir), true).unwrap();
+    let mut reopen4 = 0usize;
+    for i in 0..n {
+        let cx = (i as i32 % side) - side / 2 + off;
+        let cz = (i as i32 / side) - side / 2 + off;
+        if s4.read_chunk(key_of(cx, cz)).is_some() {
+            reopen4 += 1;
+        }
+    }
+    println!("live reopen (flag OFF): {reopen4}/{n} served from the stored container");
+    let audit4 = audit_payload(s4.read_chunk(key_of(off, off)).as_deref());
+    bridge.free_ctx();
+    println!("payload class: {audit} / live {audit4}");
 
     let ok = served == n
         && hits == n
         && reopen_ok == n
         && attempts == n as u64
         && stored == n as u64
-        && audit == "PASS";
+        && served4 == n
+        && attempts4 == n as u64
+        && stored4 == n as u64
+        && reopen4 == n
+        && audit == "PASS"
+        && audit4 == "PASS";
     println!(
         "=== chunkgen_regen: {} ===",
         if ok {
-            "PASS — the c-chunkky bridge self-heals absent keys through the REAL generator"
+            "PASS — the c-chunkky bridge self-heals absent keys through the REAL generator, store probe AND live attach contract"
         } else {
             "FAIL"
         }

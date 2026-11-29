@@ -18,6 +18,7 @@ pub mod chunknbt;
 pub mod engine;
 pub mod jvmgate;
 pub mod natives;
+pub mod regen;
 mod shim;
 pub mod store;
 
