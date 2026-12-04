@@ -142,9 +142,9 @@ fn as_compound(v: &Value) -> Option<&Map<String, Value>> {
 }
 
 /// Block-level semantic equality of two bridge payloads: identity fields,
-/// Heightmaps (the four standard maps, long-exact), PostProcessing and the
-/// DECODED BLOCKS of all 24 sections. Palette order deliberately ignored —
-/// the write path normalizes it (see the module doc).
+/// Heightmaps (elided — empty compounds, still equal-checked), PostProcessing
+/// and the DECODED BLOCKS of all 24 sections. Palette order deliberately
+/// ignored — the write path normalizes it (see the module doc).
 fn bridge_equal(a: &[u8], b: &[u8]) -> bool {
     let va: Value = match fastnbt::from_bytes(a) {
         Ok(v) => v,
@@ -257,14 +257,12 @@ fn autoregen_chunkgen_bridge_payload_class() {
             }
         }
     }
-    // heightmaps: four standard maps, 37 longs each
+    // heightmaps: elided — the Paper-observed on-disk shape, empty compound
     let hm = as_compound(m.get("Heightmaps").unwrap()).unwrap();
-    for k in ["MOTION_BLOCKING", "WORLD_SURFACE", "OCEAN_FLOOR", "MOTION_BLOCKING_NO_LEAVES"] {
-        match hm.get(k) {
-            Some(Value::LongArray(la)) => assert_eq!(la.as_ref().len(), 37, "{k} packing"),
-            _ => panic!("heightmap {k} missing"),
-        }
-    }
+    assert!(
+        hm.is_empty(),
+        "bridge payloads must ship the elided (empty) Heightmaps compound"
+    );
 
     // --- the store loop: serve, store, self-heal ---
     let dir = fresh_dir("cgregen-bridge");

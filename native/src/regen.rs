@@ -198,32 +198,16 @@ pub fn chunk_payload_from_blocks(blocks: &[u16], cx: i32, cz: i32) -> Vec<u8> {
         sections.push(Value::Compound(sec));
     }
 
-    // heightmaps: entries are absolute y + 1, water counts as the column's top
-    let mut hm_mb = [0u32; 256];
-    let mut hm_ws = [0u32; 256];
-    for i in 0..256 {
-        let h = heights[i];
-        let top = h.max(SEA);
-        hm_mb[i] = (top + 1).max(1) as u32;
-        hm_ws[i] = (h + 1).max(1) as u32;
-    }
-    let mut hms: Map<String, Value> = Map::new();
-    hms.insert(
-        "MOTION_BLOCKING".to_string(),
-        Value::LongArray(LongArray::new(pack_hmap(&hm_mb))),
-    );
-    hms.insert(
-        "WORLD_SURFACE".to_string(),
-        Value::LongArray(LongArray::new(pack_hmap(&hm_ws))),
-    );
-    hms.insert(
-        "OCEAN_FLOOR".to_string(),
-        Value::LongArray(LongArray::new(pack_hmap(&hm_ws))),
-    );
-    hms.insert(
-        "MOTION_BLOCKING_NO_LEAVES".to_string(),
-        Value::LongArray(LongArray::new(pack_hmap(&hm_mb))),
-    );
+    // heightmaps: ELIDED (v0.9.139). The bridge payload ships the same shape
+    // real Paper 26.2 chunks store on disk — an EMPTY Heightmaps compound —
+    // observed on the committed JJThunder corpus (728/728 chunks, semantic
+    // verify ok=728 bad=0): the server rebuilds heightmaps on load, they are
+    // pure derived data. Storing the 4x37-long bodies cost ~200-400 B/chunk
+    // after the canonical pipeline (unique per noise-terrain chunk, so dedup
+    // cannot absorb them); the elision is vanilla-sanctioned and exact.
+    // pack_hmap stays public — the wgen synthetic builder keeps the full
+    // bodies so the store's heightmap paths stay exercised end to end.
+    let hms: Map<String, Value> = Map::new();
 
     let mut root: Map<String, Value> = Map::new();
     root.insert("DataVersion".to_string(), Value::Int(4189));

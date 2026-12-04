@@ -164,6 +164,41 @@ fn cold_lzma_tuned() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("CSAVES_LZMA_TUNE").as_deref() != Ok("0"))
 }
+/// v0.9.139: CSAVES_LZMA_PRESET (1-6, default 6) — the cold-tier ENCODE
+/// preset, the operator's pack-wall lever. preset 6 keeps the SHIPPED
+/// 6|EXTREME config byte-identical; presets 1-5 run PLAIN (no EXTREME) —
+/// the measured anchor: EXTREME eats the entire speed win (preset 3|E =
+/// 3.1 MB/s vs preset 3 plain = 39.1 MB/s on the real corpus, 15x) while
+/// buying back only 0.7% of the stream. Encoder-only: the raw decode side
+/// stays pinned to the preset-6 8 MiB window, and any encode dict smaller
+/// than the decode window decodes fine (LZMA distances never exceed the
+/// encode dict). Presets 7-9 would need a BIGGER decode window than the
+/// raw wire can carry (no dict size in the raw format) — an explicit
+/// out-of-range value panics, never silently clamps (opt-in never degrades
+/// silently). The MT .xz container is self-describing, so the knob rides
+/// the MT path unchanged.
+fn cold_lzma_preset() -> u32 {
+    static T: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        match std::env::var("CSAVES_LZMA_PRESET").ok().and_then(|v| v.parse::<u32>().ok()) {
+            Some(p) if (1..=6).contains(&p) => p,
+            Some(p) => panic!(
+                "CSAVES_LZMA_PRESET={p} outside 1..=6 — presets above 6 need a decode \
+                 window the raw LZMA2 wire format cannot carry"
+            ),
+            None => LZMA2_COLD_PRESET,
+        }
+    })
+}
+/// The EXTREME search-depth flag rides preset 6 only — the shipped config.
+/// Lower presets are the speed tier and run plain (see cold_lzma_preset).
+fn cold_lzma_extreme() -> u32 {
+    if cold_lzma_preset() == LZMA2_COLD_PRESET {
+        LZMA2_COLD_EXTREME
+    } else {
+        0
+    }
+}
 /// LZMA2 preset for cold slab streams (research probe point: -24.8% vs
 /// zstd-6 on the real corpus). FIXED on both encode and decode so the raw
 /// decoder's window always matches — CSAVES_COLD_LEVEL applies to the zstd
@@ -345,7 +380,7 @@ fn lzma2_compress_as(data: &[u8], stamp: u8) -> Option<(u8, Vec<u8>)> {
     // iteration reserves fresh output capacity), refuses on no-progress,
     // and Finish runs under the same room guarantee. This hardens every
     // lzma2_compress* caller (slabs AND batches) against low-ratio inputs.
-    let mut opts = liblzma::stream::LzmaOptions::new_preset(LZMA2_COLD_PRESET | LZMA2_COLD_EXTREME)
+    let mut opts = liblzma::stream::LzmaOptions::new_preset(cold_lzma_preset() | cold_lzma_extreme())
         .ok()?;
     if stamp == SLAB_CODEC_LZMA2_TUNE || stamp == SLAB_CODEC_LZMA2_NH || stamp == SLAB_CODEC_LZMA2_GNH
         || stamp == SLAB_CODEC_LZMA2_HYB
@@ -433,7 +468,7 @@ fn lzma2_compress_maybe_mt_as(data: &[u8], threads: u32, st_raw: u8, st_mt: u8) 
     // v0.9.90: the MT .xz container is self-describing, so the tuned filter
     // rides the same builder with no stamp change (old readers decode any
     // lc/lp/pb the container declares).
-    let mut opts = liblzma::stream::LzmaOptions::new_preset(LZMA2_COLD_PRESET | LZMA2_COLD_EXTREME)
+    let mut opts = liblzma::stream::LzmaOptions::new_preset(cold_lzma_preset() | cold_lzma_extreme())
         .ok()?;
     if st_mt == SLAB_CODEC_LZMA2_MT_NH
         || st_mt == SLAB_CODEC_LZMA2_MT

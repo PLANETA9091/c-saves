@@ -226,7 +226,8 @@ fn main() {
 
 /// Payload-class audit on a re-read payload straight from the store: root
 /// identity, 24 sections, every palette name inside the frozen registry,
-/// the top section monochrome air, heightmaps present (37 longs each),
+/// the top section monochrome air, heightmaps elided (empty compound —
+/// the Paper-observed on-disk shape),
 /// Status full.
 fn audit_payload(payload: Option<&[u8]>) -> &'static str {
     let bytes = match payload {
@@ -301,14 +302,12 @@ fn audit_payload(payload: Option<&[u8]>) -> &'static str {
             return "FAIL (section not compound)";
         }
     }
-    // heightmaps: four standard maps, 37 longs each
+    // heightmaps: ELIDED (v0.9.139) — the Paper-observed on-disk shape:
+    // the compound key present and EMPTY, the server rebuilds on load
     match root.get("Heightmaps") {
         Some(fastnbt::Value::Compound(hm)) => {
-            for k in ["MOTION_BLOCKING", "WORLD_SURFACE", "OCEAN_FLOOR", "MOTION_BLOCKING_NO_LEAVES"] {
-                match hm.get(k) {
-                    Some(fastnbt::Value::LongArray(la)) if la.as_ref().len() == 37 => {}
-                    _ => return "FAIL (heightmap shape)",
-                }
+            if !hm.is_empty() {
+                return "FAIL (heightmap shape)";
             }
         }
         _ => return "FAIL (Heightmaps missing)",
