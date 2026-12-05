@@ -67,6 +67,10 @@ fn dir_bytes(p: &std::path::Path) -> u64 {
     total
 }
 
+fn wgen_registry_strings() -> Vec<String> {
+    wgen::CGREGISTRY.iter().map(|s| s.to_string()).collect()
+}
+
 fn main() {
     let dir = std::env::var("CGREGEN_DIR").expect("CGREGEN_DIR required");
     let n: usize = env_parse("CGREGEN_N", 256);
@@ -142,7 +146,7 @@ fn main() {
     }
     println!("reopen (flag OFF): {reopen_ok}/{n} served from the stored container");
 
-    let audit = audit_payload(s2.read_chunk(key_of(0, 0)).as_deref());
+    let audit = audit_payload(s2.read_chunk(key_of(0, 0)).as_deref(), bridge.registry.as_deref(), bridge.biomes.as_deref());
     drop(s2);
 
     // 4. the LIVE attach path (v0.9.137): exactly what the agent process
@@ -185,7 +189,7 @@ fn main() {
         }
     }
     println!("live reopen (flag OFF): {reopen4}/{n} served from the stored container");
-    let audit4 = audit_payload(s4.read_chunk(key_of(off, off)).as_deref());
+    let audit4 = audit_payload(s4.read_chunk(key_of(off, off)).as_deref(), bridge.registry.as_deref(), bridge.biomes.as_deref());
     // the container's cost of the self-healed world — the compression
     // line's live number: 10-20 KiB bridge payloads land through the
     // canonical pipeline at ~1.5 KiB/chunk in the container
@@ -199,6 +203,11 @@ fn main() {
     );
     bridge.free_ctx();
     println!("payload class: {audit} / live {audit4}");
+    println!(
+        "v3 material tables: registry {} (base 22 frozen), biome table {} — the payload carries the REAL material truth",
+        bridge.registry.as_ref().map(|r| r.len()).unwrap_or(22),
+        bridge.biomes.as_ref().map(|b| b.len()).unwrap_or(0)
+    );
 
     let ok = served == n
         && hits == n
@@ -229,7 +238,11 @@ fn main() {
 /// the top section monochrome air, heightmaps elided (empty compound —
 /// the Paper-observed on-disk shape),
 /// Status full.
-fn audit_payload(payload: Option<&[u8]>) -> &'static str {
+fn audit_payload(
+    payload: Option<&[u8]>,
+    registry: Option<&Vec<String>>,
+    biome_names: Option<&Vec<String>>,
+) -> &'static str {
     let bytes = match payload {
         Some(b) => b,
         None => return "FAIL (no payload to audit)",
@@ -278,14 +291,22 @@ fn audit_payload(payload: Option<&[u8]>) -> &'static str {
         }
         _ => return "FAIL (top block_states)",
     }
-    // every section's palette must sit inside the frozen 22-block registry
+    // v3 material phase: block palettes name themselves through the BRIDGE
+    // REGISTRY (the frozen base 22 at ids 0..21 plus the extended surface
+    // states; v2 modules keep the frozen contract), and every biome palette
+    // must sit inside the native biome name table.
+    let default_reg = wgen_registry_strings();
+    let registry: &[String] = registry.map(|v| v.as_slice()).unwrap_or(&default_reg);
+    let empty_bio: Vec<String> = Vec::new();
+    let biotab: &[String] = biome_names.map(|v| v.as_slice()).unwrap_or(&empty_bio);
+    let mut biome_names_seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for sec in secs.iter() {
         if let fastnbt::Value::Compound(sm) = sec {
             if let Some(fastnbt::Value::Compound(bs)) = sm.get("block_states") {
                 if let Some(fastnbt::Value::List(pal)) = bs.get("palette") {
                     for p in pal {
                         if let fastnbt::Value::String(name) = p {
-                            if !wgen::CGREGISTRY.contains(&name.as_str()) {
+                            if !registry.iter().any(|r| r == name) {
                                 return "FAIL (palette outside registry)";
                             }
                         } else {
@@ -298,10 +319,36 @@ fn audit_payload(payload: Option<&[u8]>) -> &'static str {
             } else {
                 return "FAIL (block_states missing)";
             }
+            // biome palette audit (v3 payloads carry the REAL native grid)
+            if let Some(fastnbt::Value::Compound(bio)) = sm.get("biomes") {
+                if let Some(fastnbt::Value::List(pal)) = bio.get("palette") {
+                    for p in pal {
+                        if let fastnbt::Value::String(name) = p {
+                            if !biotab.is_empty() && !biotab.iter().any(|b| b == name) {
+                                return "FAIL (biome outside the native table)";
+                            }
+                            biome_names_seen.insert(name.as_str());
+                        } else {
+                            return "FAIL (biome palette entry type)";
+                        }
+                    }
+                    // strict-width rule: a multi-biome section MUST carry the
+                    // data array, a single-biome section MUST NOT
+                    let has_data = bio.get("data").is_some();
+                    if has_data != (pal.len() > 1) {
+                        return "FAIL (biome data/palette width shape)";
+                    }
+                } else {
+                    return "FAIL (biome palette missing)";
+                }
+            } else {
+                return "FAIL (biomes missing)";
+            }
         } else {
             return "FAIL (section not compound)";
         }
     }
+    let _ = &biome_names_seen;
     // heightmaps: ELIDED (v0.9.139) — the Paper-observed on-disk shape:
     // the compound key present and EMPTY, the server rebuilds on load
     match root.get("Heightmaps") {

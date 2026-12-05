@@ -248,6 +248,189 @@ pub fn chunk_payload_from_blocks(blocks: &[u16], cx: i32, cz: i32) -> Vec<u8> {
     fastnbt::to_bytes(&Value::Compound(root)).unwrap()
 }
 
+/// The v3 payload half: the FULL material truth. The block palettes name
+/// themselves through the BRIDGE REGISTRY (the frozen base 22 plus every
+/// extended surface state the ctx declares — the wire contract is the
+/// NAME table, discovered at attach), and each section carries the REAL
+/// native biome grid as its Biomes compound (vanilla 26.3 container:
+/// cell index `y*16 + z*4 + x` — read straight out of the server's
+/// PalettedContainer.Strategy.getIndex — fed from the module grid cell
+/// `sy*64 + x*16 + y*4 + z` of fill_biomes263). Biome palettes pack at the
+/// UNCLAMPED ceil(lg2 n) the strict reader enforces (the 4-bit clamp is
+/// block-only), single-biome sections omit the data array. A fill id
+/// outside the registry or a biome index outside the name table is a hard
+/// contract breach: panic, never silently remap.
+pub fn chunk_payload_from_blocks_v3(
+    blocks: &[u16],
+    biome_grid: &[i32],
+    cx: i32,
+    cz: i32,
+    registry: &[String],
+    biome_names: &[String],
+) -> Vec<u8> {
+    assert_eq!(blocks.len(), OUT_LEN, "c-chunkky fill buffer must be 98304 u16");
+    assert_eq!(biome_grid.len(), NSEC * 64, "biome grid must be sections*64");
+    let idx = |y: i32, z: usize, x: usize| -> usize {
+        ((y - BLOCK_MIN_Y) as usize) * 256 + z * 16 + x
+    };
+
+    // column scan: highest non-air y + 1 per column; water counts in
+    let mut heights = [0i32; 256];
+    for z in 0..16usize {
+        for x in 0..16usize {
+            let mut h = BLOCK_MIN_Y;
+            for y in (BLOCK_MIN_Y..=319).rev() {
+                if blocks[idx(y, z, x)] != 0 {
+                    h = y + 1;
+                    break;
+                }
+            }
+            heights[z * 16 + x] = h;
+        }
+    }
+
+    let mut sections: Vec<Value> = Vec::with_capacity(NSEC);
+    for sy in MIN_SEC..=MAX_SEC {
+        let base = sy * 16;
+        // first-seen palette over the section's 4096 voxels, YZX order
+        let mut slots: Vec<(usize, u8)> = Vec::with_capacity(8);
+        let mut entries: Vec<u8> = Vec::with_capacity(4096);
+        for dy in 0..16 {
+            let y = base + dy;
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    let id = blocks[idx(y, z, x)] as usize;
+                    if id >= registry.len() {
+                        panic!(
+                            "c-chunkky fill produced block id {id} outside the bridge registry (len {})",
+                            registry.len()
+                        );
+                    }
+                    let slot = match slots.iter().find(|(i, _)| *i == id) {
+                        Some(&(_, s)) => s,
+                        None => {
+                            let s = slots.len() as u8;
+                            slots.push((id, s));
+                            s
+                        }
+                    };
+                    entries.push(slot);
+                }
+            }
+        }
+        let by_slot: Vec<&str> = slots
+            .iter()
+            .map(|&(id, _)| registry[id].as_str())
+            .collect();
+
+        // the native biome grid for this section, transposed into the
+        // vanilla container order (module cell x*16+y*4+z -> vanilla
+        // cell y*16+z*4+x), first-seen palette
+        let g0 = ((sy - MIN_SEC) as usize) * 64;
+        let mut cell: [i32; 64] = [0; 64];
+        for yy in 0..4usize {
+            for zz in 0..4usize {
+                for xx in 0..4usize {
+                    let g = biome_grid[g0 + xx * 16 + yy * 4 + zz];
+                    if g < 0 || g as usize >= biome_names.len() {
+                        panic!(
+                            "c-chunkky biome grid index {g} outside the biome table (len {}) at section {sy}",
+                            biome_names.len()
+                        );
+                    }
+                    cell[yy * 16 + zz * 4 + xx] = g;
+                }
+            }
+        }
+        let mut bslots: Vec<(usize, u8)> = Vec::with_capacity(2);
+        let mut bentries: Vec<u8> = Vec::with_capacity(64);
+        for &g in &cell {
+            let gi = g as usize;
+            let slot = match bslots.iter().find(|(i, _)| *i == gi) {
+                Some(&(_, s)) => s,
+                None => {
+                    let s = bslots.len() as u8;
+                    bslots.push((gi, s));
+                    s
+                }
+            };
+            bentries.push(slot);
+        }
+        let bpalette: Vec<Value> = bslots
+            .iter()
+            .map(|&(gi, _)| Value::String(biome_names[gi].clone()))
+            .collect();
+
+        let mut sec: Map<String, Value> = Map::new();
+        sec.insert("Y".to_string(), Value::Byte(sy as i8));
+        let mut bio: Map<String, Value> = Map::new();
+        bio.insert("palette".to_string(), Value::List(bpalette));
+        if bslots.len() > 1 {
+            // biomes (64 entries) pack at the UNCLAMPED ceil(lg2 n) — the
+            // 4-bit clamp is block-only, the strict reader rejects a wider
+            // biome storage outright
+            let bits = bits_for(bslots.len()).max(1);
+            bio.insert(
+                "data".to_string(),
+                Value::LongArray(LongArray::new(pack(&bentries, bits))),
+            );
+        }
+        sec.insert("biomes".to_string(), Value::Compound(bio));
+
+        let mut bs: Map<String, Value> = Map::new();
+        let palette: Vec<Value> =
+            by_slot.iter().map(|k| Value::String(k.to_string())).collect();
+        bs.insert("palette".to_string(), Value::List(palette));
+        if by_slot.len() > 1 {
+            let bits = bits_for(by_slot.len()).max(4);
+            bs.insert(
+                "data".to_string(),
+                Value::LongArray(LongArray::new(pack(&entries, bits))),
+            );
+        }
+        sec.insert("block_states".to_string(), Value::Compound(bs));
+        sections.push(Value::Compound(sec));
+    }
+
+    // heightmaps: ELIDED (v0.9.139) — the Paper-observed on-disk shape
+    let hms: Map<String, Value> = Map::new();
+
+    let mut root: Map<String, Value> = Map::new();
+    root.insert("DataVersion".to_string(), Value::Int(4189));
+    root.insert("yPos".to_string(), Value::Int(MIN_SEC));
+    root.insert("Status".to_string(), Value::String("minecraft:full".into()));
+    root.insert("lastUpdate".to_string(), Value::Long(0));
+    root.insert(
+        "InhabitedTime".to_string(),
+        Value::Long(((cx as i64 * 31 + cz as i64 * 17) % 937) as i64),
+    );
+    root.insert("sections".to_string(), Value::List(sections));
+    root.insert("Heightmaps".to_string(), Value::Compound(hms));
+    root.insert(
+        "PostProcessing".to_string(),
+        Value::List((0..NSEC).map(|_| Value::List(Vec::new())).collect()),
+    );
+    root.insert("block_entities".to_string(), Value::List(Vec::new()));
+
+    if (cx ^ cz) % 5 == 0 {
+        let mut bl: Map<String, Value> = Map::new();
+        bl.insert("min_section_height".to_string(), Value::Int(MIN_SEC));
+        bl.insert("sections_count".to_string(), Value::Int(NSEC as i32));
+        bl.insert("old_noise".to_string(), Value::Byte(0));
+        bl.insert(
+            "section_pos_heights".to_string(),
+            Value::IntArray(IntArray::new(
+                (0..NSEC)
+                    .map(|i| (MIN_SEC + i as i32) * 16 + heights[(i * 5) % 256] / 2)
+                    .collect(),
+            )),
+        );
+        root.insert("blending_data".to_string(), Value::Compound(bl));
+    }
+
+    fastnbt::to_bytes(&Value::Compound(root)).unwrap()
+}
+
 // -------------------------------------------------------- dlopen half ------
 
 const RTLD_LOCAL: c_int = 0;
@@ -263,16 +446,28 @@ extern "C" {
 /// closure calls into must outlive every store clone), `free_ctx` releases
 /// the generator context when the caller knows the store is gone.
 pub struct Bridge {
-    /// The frozen ABI the bridge was resolved against (2).
+    /// The ABI the bridge was resolved against (2 = the frozen v2 contract,
+    /// 3 = the material-phase additive extension).
     pub abi: u32,
     /// The generator context handle (i64 per the C ABI; > 0 on success).
     pub ctx: i64,
     /// The library path the bridge was loaded from.
     pub lib: String,
+    /// v3 material tables (None on an abi v2 module): id -> plain block
+    /// name for EVERY id `fill` can emit (frozen base 22 + extended), and
+    /// the native biome name table the fill_biomes grid indexes into.
+    pub registry: Option<Arc<Vec<String>>>,
+    pub biomes: Option<Arc<Vec<String>>>,
     handle: *mut c_void,
     ctx_free: unsafe extern "C" fn(i64),
     ctx_new: unsafe extern "C" fn(i64, i32, i32) -> i64,
     fill: unsafe extern "C" fn(i64, i32, i32, *mut u16, usize) -> i32,
+    registry_len: Option<unsafe extern "C" fn(i64) -> i32>,
+    registry_name: Option<unsafe extern "C" fn(i64, i32) -> *const c_char>,
+    biome_count: Option<unsafe extern "C" fn(i64) -> i32>,
+    biome_name: Option<unsafe extern "C" fn(i64, i32) -> *const c_char>,
+    fill_biomes: Option<unsafe extern "C" fn(i64, i32, i32, *mut i32, usize) -> i32>,
+    arm_carve: Option<unsafe extern "C" fn(i32) -> i32>,
 }
 
 // The handle is a dlopen token (no thread-bound state); the generator
@@ -329,19 +524,70 @@ fn resolve(path: &str) -> Result<Bridge, String> {
         >(sym("crussty_chunkgen_fill")?)
     };
     let abi = unsafe { abi_version() };
-    if abi != 2 {
+    if abi != 2 && abi != 3 {
         return Err(format!(
-            "c-chunkky chunkgen ABI v{abi}, the bridge pins the frozen v2 contract"
+            "c-chunkky chunkgen ABI v{abi}, the bridge pins the frozen v2 + material-phase v3 contracts"
         ));
     }
+    // v3 material-phase symbols: REQUIRED at v3 (an explicitly pointed
+    // library that declares v3 and drops a symbol is broken — opt-in never
+    // degrades silently), absent at v2 (the plains-stub contract).
+    let (registry_len, registry_name, biome_count, biome_name, fill_biomes, arm_carve) = if abi
+        >= 3
+    {
+        let g = |name: &str| -> Result<*mut c_void, String> { sym(name) };
+        (
+            Some(unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i64) -> i32>(
+                    g("crussty_chunkgen_registry_len")?,
+                )
+            }),
+            Some(unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i64, i32) -> *const c_char>(
+                    g("crussty_chunkgen_registry_name")?,
+                )
+            }),
+            Some(unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i64) -> i32>(
+                    g("crussty_chunkgen_biome_count")?,
+                )
+            }),
+            Some(unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i64, i32) -> *const c_char>(
+                    g("crussty_chunkgen_biome_name")?,
+                )
+            }),
+            Some(unsafe {
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(i64, i32, i32, *mut i32, usize) -> i32,
+                >(g("crussty_chunkgen_fill_biomes")?)
+            }),
+            Some(unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i32) -> i32>(
+                    g("crussty_chunkgen_arm_carve_in_fill")?,
+                )
+            }),
+        )
+    } else {
+        (None, None, None, None, None, None)
+    };
     Ok(Bridge {
         abi,
         ctx: 0, // assigned by enable() after ctx_new
         lib: path.to_string(),
+        registry: None,
+        biomes: None,
         handle: h,
         ctx_free,
         ctx_new,
         fill,
+        registry_len,
+        registry_name,
+        biome_count,
+        biome_name,
+        fill_biomes,
+        arm_carve,
     })
 }
 
@@ -366,9 +612,58 @@ pub fn enable(
     }
     b.ctx = ctx;
 
+    // v3 material phase: pull the name tables ONCE and arm the in-fill
+    // carver tail (vanilla buildTerrain order — terrain without caves is
+    // not the vanilla material truth).
+    let (registry, biomes, fill_biomes) = if b.abi >= 3 {
+        let rlen = unsafe { (b.registry_len.unwrap())(ctx) };
+        let rname = b.registry_name.unwrap();
+        let registry: Vec<String> = (0..rlen)
+            .map(|i| {
+                let p = unsafe { rname(ctx, i) };
+                assert!(!p.is_null(), "registry_name({ctx},{i}) = NULL");
+                unsafe { std::ffi::CStr::from_ptr(p) }
+                    .to_str()
+                    .expect("registry name utf8")
+                    .to_string()
+            })
+            .collect();
+        let bcount = unsafe { (b.biome_count.unwrap())(ctx) };
+        let bname = b.biome_name.unwrap();
+        let biomes: Vec<String> = (0..bcount)
+            .map(|i| {
+                let p = unsafe { bname(ctx, i) };
+                assert!(!p.is_null(), "biome_name({ctx},{i}) = NULL");
+                unsafe { std::ffi::CStr::from_ptr(p) }
+                    .to_str()
+                    .expect("biome name utf8")
+                    .to_string()
+            })
+            .collect();
+        if let Some(arm) = b.arm_carve {
+            unsafe { arm(1) };
+        }
+        eprintln!(
+            "[c-saves] autoregen v3 material tables: registry {} blocks (base 22 frozen), {} biomes, carvers armed",
+            registry.len(),
+            biomes.len()
+        );
+        (
+            Some(Arc::new(registry)),
+            Some(Arc::new(biomes)),
+            b.fill_biomes,
+        )
+    } else {
+        (None, None, None)
+    };
+    b.registry = registry.clone();
+    b.biomes = biomes.clone();
+
     let fill = b.fill;
     let buf: Arc<Mutex<Box<[u16; OUT_LEN]>>> =
         Arc::new(Mutex::new(vec![0u16; OUT_LEN].into_boxed_slice().try_into().unwrap()));
+    let bbuf: Arc<Mutex<Vec<i32>>> =
+        Arc::new(Mutex::new(vec![0i32; NSEC * 64]));
     let ctx_handle = ctx;
     store.set_autoregen_source(Some(Arc::new(move |key| {
         let cx = (key >> 32) as i32;
@@ -378,8 +673,32 @@ pub fn enable(
         if rc != 0 {
             panic!("crussty_chunkgen_fill({cx},{cz}) = {rc}");
         }
-        // the bridge's payload half: u16 blocks -> vanilla-shaped NBT
-        Some(chunk_payload_from_blocks(scratch.as_slice(), cx, cz))
+        // the bridge's payload half: u16 blocks -> vanilla-shaped NBT.
+        // v3: the REAL material truth — registry-driven palettes + the
+        // native biome grid as per-section Biomes compounds.
+        if let (Some(reg), Some(bio_names), Some(fbio)) =
+            (&registry, &biomes, fill_biomes)
+        {
+            let mut bgrid = bbuf.lock().unwrap();
+            let need = NSEC * 64;
+            if bgrid.len() < need {
+                bgrid.resize(need, 0);
+            }
+            let rbc = unsafe { fbio(ctx_handle, cx, cz, bgrid.as_mut_ptr(), bgrid.len()) };
+            if rbc != 0 {
+                panic!("crussty_chunkgen_fill_biomes({cx},{cz}) = {rbc}");
+            }
+            Some(chunk_payload_from_blocks_v3(
+                scratch.as_slice(),
+                &bgrid[..need],
+                cx,
+                cz,
+                reg,
+                bio_names,
+            ))
+        } else {
+            Some(chunk_payload_from_blocks(scratch.as_slice(), cx, cz))
+        }
     })));
     Ok(b)
 }
