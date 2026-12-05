@@ -305,12 +305,43 @@ fn audit_payload(
             if let Some(fastnbt::Value::Compound(bs)) = sm.get("block_states") {
                 if let Some(fastnbt::Value::List(pal)) = bs.get("palette") {
                     for p in pal {
-                        if let fastnbt::Value::String(name) = p {
-                            if !registry.iter().any(|r| r == name) {
-                                return "FAIL (palette outside registry)";
+                        // mat3: a palette entry may be a full state compound
+                        // {"Name": ..., "Properties": {...}} — the deco phase's
+                        // material truth. The FULL state string (name + props) must
+                        // sit inside the bridge registry either way.
+                        let state = match p {
+                            fastnbt::Value::String(name) => name.clone(),
+                            fastnbt::Value::Compound(cm) => {
+                                let Some(fastnbt::Value::String(nm)) = cm.get("Name") else {
+                                    return "FAIL (palette entry type)";
+                                };
+                                let mut s = nm.clone();
+                                if let Some(fastnbt::Value::Compound(props)) = cm.get("Properties") {
+                                    let mut kvs: Vec<(String, String)> = props
+                                        .iter()
+                                        .filter_map(|(k, v)| match v {
+                                            fastnbt::Value::String(vs) => {
+                                                Some((k.clone(), vs.clone()))
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    kvs.sort();
+                                    s.push('[');
+                                    s.push_str(
+                                        &kvs.iter()
+                                            .map(|(k, v)| format!("{k}={v}"))
+                                            .collect::<Vec<_>>()
+                                            .join(","),
+                                    );
+                                    s.push(']');
+                                }
+                                s
                             }
-                        } else {
-                            return "FAIL (palette entry type)";
+                            _ => return "FAIL (palette entry type)",
+                        };
+                        if !registry.iter().any(|r| *r == state) {
+                            return "FAIL (palette outside registry)";
                         }
                     }
                 } else {

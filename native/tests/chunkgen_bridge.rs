@@ -104,6 +104,36 @@ fn section_names(sec: &Value) -> Vec<String> {
             .iter()
             .map(|v| match v {
                 Value::String(s) => s.clone(),
+                // mat3: {"Name": ..., "Properties": {...}} full-state entries —
+                // canonicalized back to name[k=v,...] (props sorted) so any
+                // state drift is caught by the list comparison
+                Value::Compound(cm) => {
+                    let name = match cm.get("Name") {
+                        Some(Value::String(s)) => s.clone(),
+                        _ => panic!("palette compound without Name"),
+                    };
+                    match cm.get("Properties") {
+                        Some(Value::Compound(props)) if !props.is_empty() => {
+                            let mut kvs: Vec<(String, String)> = props
+                                .iter()
+                                .filter_map(|(k, v)| match v {
+                                    Value::String(vs) => Some((k.clone(), vs.clone())),
+                                    _ => None,
+                                })
+                                .collect();
+                            kvs.sort();
+                            format!(
+                                "{}[{}]",
+                                name,
+                                kvs.iter()
+                                    .map(|(k, v)| format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        }
+                        _ => name,
+                    }
+                }
                 _ => panic!("palette entry not a string"),
             })
             .collect(),

@@ -248,6 +248,57 @@ pub fn chunk_payload_from_blocks(blocks: &[u16], cx: i32, cz: i32) -> Vec<u8> {
     fastnbt::to_bytes(&Value::Compound(root)).unwrap()
 }
 
+/// A v3 registry name may carry vanilla state properties after '[' —
+/// "minecraft:oak_leaves[distance=3,persistent=false,waterlogged=false]" —
+/// the deco phase's material truth (leaf distances, log axes, snowy grass).
+/// The vanilla palette entry shape: a plain "Name" string when the WHOLE
+/// palette is property-free, {"Name": ..., "Properties": {k: v, ...}} (or
+/// just {"Name"} for the property-free states of a mixed palette) when any
+/// state carries properties — NBT lists are homogeneous, so a mixed palette
+/// must promote EVERY entry to the compound form (the plain-string list with
+/// a compound inside desyncs every strict reader).
+fn palette_compound(name: &str) -> Value {
+    let mut m: Map<String, Value> = Map::new();
+    match name.split_once('[') {
+        Some((base, props)) => {
+            m.insert("Name".to_string(), Value::String(base.to_string()));
+            let props = props.trim_end_matches(']');
+            if !props.is_empty() {
+                let mut pm: Map<String, Value> = Map::new();
+                for kv in props.split(',') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        pm.insert(k.to_string(), Value::String(v.to_string()));
+                    }
+                }
+                m.insert("Properties".to_string(), Value::Compound(pm));
+            }
+        }
+        None => {
+            m.insert("Name".to_string(), Value::String(name.to_string()));
+        }
+    }
+    Value::Compound(m)
+}
+
+fn palette_entry(name: &str) -> Value {
+    let Some((base, props)) = name.split_once('[') else {
+        return Value::String(name.to_string());
+    };
+    let props = props.trim_end_matches(']');
+    let mut m: Map<String, Value> = Map::new();
+    m.insert("Name".to_string(), Value::String(base.to_string()));
+    if !props.is_empty() {
+        let mut pm: Map<String, Value> = Map::new();
+        for kv in props.split(',') {
+            if let Some((k, v)) = kv.split_once('=') {
+                pm.insert(k.to_string(), Value::String(v.to_string()));
+            }
+        }
+        m.insert("Properties".to_string(), Value::Compound(pm));
+    }
+    Value::Compound(m)
+}
+
 /// The v3 payload half: the FULL material truth. The block palettes name
 /// themselves through the BRIDGE REGISTRY (the frozen base 22 plus every
 /// extended surface state the ctx declares — the wire contract is the
@@ -378,8 +429,19 @@ pub fn chunk_payload_from_blocks_v3(
         sec.insert("biomes".to_string(), Value::Compound(bio));
 
         let mut bs: Map<String, Value> = Map::new();
-        let palette: Vec<Value> =
-            by_slot.iter().map(|k| Value::String(k.to_string())).collect();
+        // homogeneous palette: any property-bearing state promotes EVERY
+        // entry to the compound form (NBT lists carry ONE element type)
+        let any_props = by_slot.iter().any(|k| k.contains('['));
+        let palette: Vec<Value> = by_slot
+            .iter()
+            .map(|k| {
+                if any_props {
+                    palette_compound(k)
+                } else {
+                    Value::String(k.to_string())
+                }
+            })
+            .collect();
         bs.insert("palette".to_string(), Value::List(palette));
         if by_slot.len() > 1 {
             let bits = bits_for(by_slot.len()).max(4);
@@ -739,5 +801,57 @@ pub fn maybe_attach_live(store: &Arc<Store>, kind: &str) {
             b.lib, b.abi, b.ctx
         ),
         Err(e) => panic!("[c-saves] autoregen bridge enable FAILED: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn v3_palette_compound_roundtrip() {
+        let reg = vec![
+            "minecraft:air".to_string(),
+            "minecraft:oak_log".to_string(),
+            "minecraft:oak_leaves[distance=3,persistent=false,waterlogged=false]".to_string(),
+        ];
+        let mut blocks = vec![0u16; OUT_LEN];
+        blocks[1000] = 1;
+        blocks[2000] = 2;
+        let grid = vec![0i32; NSEC * 64];
+        let bytes = chunk_payload_from_blocks_v3(
+            &blocks,
+            &grid,
+            0,
+            0,
+            &reg,
+            &["minecraft:plains".to_string()],
+        );
+        let v: fastnbt::Value =
+            fastnbt::from_bytes(&bytes).expect("payload must parse back as NBT");
+        if let fastnbt::Value::Compound(root) = v {
+            let secs = match root.get("sections") {
+                Some(fastnbt::Value::List(l)) => l,
+                _ => panic!("sections missing"),
+            };
+            let mut found_compound = false;
+            for sec in secs {
+                if let fastnbt::Value::Compound(sm) = sec {
+                    if let Some(fastnbt::Value::Compound(bs)) = sm.get("block_states") {
+                        if let Some(fastnbt::Value::List(pal)) = bs.get("palette") {
+                            for p in pal {
+                                if let fastnbt::Value::Compound(cm) = p {
+                                    found_compound = true;
+                                    assert!(cm.contains_key("Name"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(found_compound, "a compound palette entry must survive");
+        } else {
+            panic!("root not a compound");
+        }
     }
 }
